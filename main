@@ -1,16 +1,12 @@
-import os
 import time
-from datetime import datetime, timedelta
-import httpx
+import yfinance as yf
 from fastapi import FastAPI
 from fastapi.responses import HTMLResponse
 
 app = FastAPI(title="BSE SENSEX 9-TF Cloud Matrix")
 
-UPSTOX_TOKEN = os.getenv("UPSTOX_ACCESS_TOKEN", "")
-INSTRUMENT_KEY = "BSE_INDEX|SENSEX"
+TICKER = "^BSESN"
 
-# SENSEX point proximity thresholds per timeframe
 THRESHOLDS = {
     "1m": 35.0, "5m": 50.0, "15m": 75.0,
     "1H": 110.0, "4H": 160.0, "1D": 250.0,
@@ -57,88 +53,80 @@ def calc_pivots(h: float, l: float, c: float, live_price: float, tf: str):
         "bias": "BULLISH" if live_price >= p else "BEARISH",
     }
 
-def aggregate_bars(candles: list, count: int):
-    # Upstox returns newest first: [timestamp, open, high, low, close, vol, oi]
-    # Skip index 0 (current open candle) and aggregate closed candles [1 : 1 + count]
-    closed = candles[1 : 1 + count]
-    if len(closed) < count:
-        return None
-    h = max(float(c[2]) for c in closed)
-    l = min(float(c[3]) for c in closed)
-    close_price = float(closed[0][4])  # Most recent closed bar's close
-    return h, l, close_price
+def fetch_df(period: str, interval: str):
+    df = yf.download(
+        tickers=TICKER,
+        period=period,
+        interval=interval,
+        progress=False,
+        multi_level_index=False,
+    )
+    return df.dropna() if df is not None and not df.empty else None
 
 @app.get("/api/levels")
-async def get_levels():
-    if not UPSTOX_TOKEN:
-        return {"error": "Set UPSTOX_ACCESS_TOKEN in Render Environment Variables"}
-
+def get_levels():
     now = time.time()
-    if CACHE["data"] and (now - CACHE["ts"]) < 5:
+    if CACHE["data"] and (now - CACHE["ts"]) < 15:
         return CACHE["data"]
 
-    headers = {"Accept": "application/json", "Authorization": f"Bearer {UPSTOX_TOKEN}"}
-    encoded_key = "BSE_INDEX%7CSENSEX"
-    today = datetime.now().strftime("%Y-%m-%d")
-    past_400d = (datetime.now() - timedelta(days=400)).strftime("%Y-%m-%d")
+    try:
+        df_1m = fetch_df("2d", "1m")
+        df_5m = fetch_df("5d", "5m")
+        df_15m = fetch_df("5d", "15m")
+        df_1h = fetch_df("1mo", "1h")
+        df_1d = fetch_df("1mo", "1d")
+        df_1w = fetch_df("3mo", "1wk")
+        df_1mo = fetch_df("1y", "1mo")
 
-    async with httpx.AsyncClient(timeout=10.0) as client:
-        # 1. Live LTP
-        ltp_res = await client.get(
-            f"https://api.upstox.com/v2/market-quote/ltp?instrument_key={encoded_key}",
-            headers=headers,
-        )
-        if ltp_res.status_code == 401:
-            return {"error": "Upstox token expired (UDAPI100050). Update UPSTOX_ACCESS_TOKEN in Render."}
-        ltp_json = ltp_res.json()
-        quote_data = next(iter(ltp_json.get("data", {}).values()), {})
-        live_price = float(quote_data.get("last_price", 0))
-        if not live_price:
-            return {"error": "Unable to fetch live SENSEX LTP from Upstox."}
+        if df_1m is None and df_1d is None:
+            return {"error": "Unable to fetch ^BSESN data from Yahoo Finance."}
 
-        # 2. Intraday 1-minute candles (used for 1m, 5m, 15m, 1H, 4H)
-        intra_res = await client.get(
-            f"https://api.upstox.com/v2/historical-candle/intraday/{encoded_key}/1minute",
-            headers=headers,
-        )
-        intra_candles = intra_res.json().get("data", {}).get("candles", [])
+        # Latest available price from 1m bar (or daily bar if market closed)
+        src_price = df_1m if df_1m is not None else df_1d
+        live_price = round(float(src_price["Close"].iloc[-1]), 2)
 
-        # 3. Historical Daily, Weekly, Monthly candles
-        day_res = await client.get(
-            f"https://api.upstox.com/v2/historical-candle/{encoded_key}/day/{today}/{past_400d}",
-            headers=headers,
-        )
-        week_res = await client.get(
-            f"https://api.upstox.com/v2/historical-candle/{encoded_key}/week/{today}/{past_400d}",
-            headers=headers,
-        )
-        month_res = await client.get(
-            f"https://api.upstox.com/v2/historical-candle/{encoded_key}/month/{today}/{past_400d}",
-            headers=headers,
-        )
+        results = []
 
-        day_candles = day_res.json().get("data", {}).get("candles", [])
-        week_candles = week_res.json().get("data", {}).get("candles", [])
-        month_candles = month_res.json().get("data", {}).get("candles", [])
+        # Single closed bar timeframes (iloc[-2] = last completed bar)
+        single_tfs = [
+            ("1m", df_1m),
+            ("5m", df_5m),
+            ("15m", df_15m),
+            ("1H", df_1h),
+        ]
+        for label, df in single_tfs:
+            if df is not None and len(df) >= 2:
+                bar = df.iloc[-2]
+                results.append(calc_pivots(float(bar["High"]), float(bar["Low"]), float(bar["Close"]), live_price, label))
 
-    results = []
-    # Intraday aggregations from 1-minute bars (falls back to daily if pre-market)
-    base_intraday = intra_candles if len(intra_candles) > 245 else day_candles
-    for tf, bar_count in [("1m", 1), ("5m", 5), ("15m", 15), ("1H", 60), ("4H", 240)]:
-        hlc = aggregate_bars(base_intraday, bar_count)
-        if hlc:
-            results.append(calc_pivots(*hlc, live_price, tf))
+        # 4H aggregated from last 4 closed 1H bars (iloc[-5:-1])
+        if df_1h is not None and len(df_1h) >= 5:
+            closed_4h = df_1h.iloc[-5:-1]
+            h_4h = float(closed_4h["High"].max())
+            l_4h = float(closed_4h["Low"].min())
+            c_4h = float(closed_4h["Close"].iloc[-1])
+            results.append(calc_pivots(h_4h, l_4h, c_4h, live_price, "4H"))
 
-    # Higher Timeframes: 1D, 1W, 1M, 2M
-    for tf, src, cnt in [("1D", day_candles, 1), ("1W", week_candles, 1), ("1M", month_candles, 1), ("2M", month_candles, 2)]:
-        hlc = aggregate_bars(src, cnt)
-        if hlc:
-            results.append(calc_pivots(*hlc, live_price, tf))
+        # 1D, 1W, 1M single closed bars
+        for label, df in [("1D", df_1d), ("1W", df_1w), ("1M", df_1mo)]:
+            if df is not None and len(df) >= 2:
+                bar = df.iloc[-2]
+                results.append(calc_pivots(float(bar["High"]), float(bar["Low"]), float(bar["Close"]), live_price, label))
 
-    payload = {"symbol": "BSE SENSEX", "mid": round(live_price, 2), "timeframes": results}
-    CACHE["data"] = payload
-    CACHE["ts"] = now
-    return payload
+        # 2M aggregated from last 2 closed 1M bars (iloc[-3:-1])
+        if df_1mo is not None and len(df_1mo) >= 3:
+            closed_2m = df_1mo.iloc[-3:-1]
+            h_2m = float(closed_2m["High"].max())
+            l_2m = float(closed_2m["Low"].min())
+            c_2m = float(closed_2m["Close"].iloc[-1])
+            results.append(calc_pivots(h_2m, l_2m, c_2m, live_price, "2M"))
+
+        payload = {"symbol": "BSE SENSEX (^BSESN)", "mid": live_price, "timeframes": results}
+        CACHE["data"] = payload
+        CACHE["ts"] = now
+        return payload
+    except Exception as e:
+        return {"error": f"Server error: {str(e)}"}
 
 @app.get("/", response_class=HTMLResponse)
 def dashboard():
@@ -172,7 +160,7 @@ def dashboard():
       <div style="font-size:11px;color:#94a3b8;">BSE SENSEX 9-TIMEFRAME CLOUD MATRIX</div>
       <div class="price" id="livePrice">Loading...</div>
     </div>
-    <div style="color:#94a3b8;font-size:12px;">5s Refresh</div>
+    <div style="color:#94a3b8;font-size:12px;">15s Refresh</div>
   </div>
   <div class="wrap">
     <table>
@@ -207,7 +195,7 @@ async function refresh() {
   } catch (e) { console.error(e); }
 }
 refresh();
-setInterval(refresh, 5000);
+setInterval(refresh, 15000);
 </script>
 </body>
 </html>"""
