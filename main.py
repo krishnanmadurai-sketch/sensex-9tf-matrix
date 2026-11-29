@@ -1,4 +1,6 @@
 import time
+from datetime import datetime
+import pytz
 import yfinance as yf
 from fastapi import FastAPI
 from fastapi.responses import HTMLResponse
@@ -6,6 +8,7 @@ from fastapi.responses import HTMLResponse
 app = FastAPI(title="BSE SENSEX 9-TF Cloud Matrix")
 
 TICKER = "^BSESN"
+IST = pytz.timezone("Asia/Kolkata")
 
 THRESHOLDS = {
     "1m": 35.0, "5m": 50.0, "15m": 75.0,
@@ -15,7 +18,7 @@ THRESHOLDS = {
 
 CACHE = {"data": None, "ts": 0}
 
-def calc_pivots(h: float, l: float, c: float, live_price: float, tf: str):
+def calc_pivots(h: float, l: float, c: float, live_price: float, tf: str, period_label: str):
     p = (h + l + c) / 3.0
     r1 = (2.0 * p) - l
     r2 = p + (h - l)
@@ -46,6 +49,8 @@ def calc_pivots(h: float, l: float, c: float, live_price: float, tf: str):
 
     return {
         "tf": tf,
+        "period": period_label,
+        "hlc": f"H:{h:,.2f} | L:{l:,.2f} | C:{c:,.2f}",
         "levels": levels,
         "closest": closest,
         "is_active": is_active,
@@ -61,16 +66,32 @@ def fetch_df(period: str, interval: str):
         progress=False,
         multi_level_index=False,
     )
-    return df.dropna() if df is not None and not df.empty else None
+    if df is None or df.empty:
+        return None
+    df = df.dropna()
+    if df.index.tz is None:
+        df.index = df.index.tz_localize("UTC").tz_convert(IST)
+    else:
+        df.index = df.index.tz_convert(IST)
+    return df
+
+def is_market_open(now_ist: datetime) -> bool:
+    if now_ist.weekday() >= 5:  # Saturday (5) or Sunday (6)
+        return False
+    mins = now_ist.hour * 60 + now_ist.minute
+    return (9 * 60 + 15) <= mins <= (15 * 60 + 30)
 
 @app.get("/api/levels")
 def get_levels():
-    now = time.time()
-    if CACHE["data"] and (now - CACHE["ts"]) < 15:
+    now_ts = time.time()
+    if CACHE["data"] and (now_ts - CACHE["ts"]) < 15:
         return CACHE["data"]
 
+    now_ist = datetime.now(IST)
+    market_live = is_market_open(now_ist)
+
     try:
-        df_1m = fetch_df("2d", "1m")
+        df_1m = fetch_df("5d", "1m")
         df_5m = fetch_df("5d", "5m")
         df_15m = fetch_df("5d", "15m")
         df_1h = fetch_df("1mo", "1h")
@@ -78,52 +99,84 @@ def get_levels():
         df_1w = fetch_df("3mo", "1wk")
         df_1mo = fetch_df("1y", "1mo")
 
-        if df_1m is None and df_1d is None:
+        if df_1d is None:
             return {"error": "Unable to fetch ^BSESN data from Yahoo Finance."}
 
-        # Latest available price from 1m bar (or daily bar if market closed)
-        src_price = df_1m if df_1m is not None else df_1d
+        src_price = df_1m if (df_1m is not None and len(df_1m) > 0) else df_1d
         live_price = round(float(src_price["Close"].iloc[-1]), 2)
 
         results = []
 
-        # Single closed bar timeframes (iloc[-2] = last completed bar)
-        single_tfs = [
-            ("1m", df_1m),
-            ("5m", df_5m),
-            ("15m", df_15m),
-            ("1H", df_1h),
-        ]
-        for label, df in single_tfs:
-            if df is not None and len(df) >= 2:
-                bar = df.iloc[-2]
-                results.append(calc_pivots(float(bar["High"]), float(bar["Low"]), float(bar["Close"]), live_price, label))
+        # When market is open, iloc[-1] is forming -> use iloc[-2].
+        # When market is closed, iloc[-1] is the final closed bar -> use iloc[-1].
+        idx = -2 if market_live else -1
 
-        # 4H aggregated from last 4 closed 1H bars (iloc[-5:-1])
-        if df_1h is not None and len(df_1h) >= 5:
-            closed_4h = df_1h.iloc[-5:-1]
-            h_4h = float(closed_4h["High"].max())
-            l_4h = float(closed_4h["Low"].min())
-            c_4h = float(closed_4h["Close"].iloc[-1])
-            results.append(calc_pivots(h_4h, l_4h, c_4h, live_price, "4H"))
+        for label, df, fmt_str in [
+            ("1m",  df_1m,  "%d %b %H:%M"),
+            ("5m",  df_5m,  "%d %b %H:%M"),
+            ("15m", df_15m, "%d %b %H:%M"),
+            ("1H",  df_1h,  "%d %b %H:%M"),
+        ]:
+            if df is not None and len(df) >= abs(idx):
+                bar = df.iloc[idx]
+                ts_lbl = df.index[idx].strftime(fmt_str)
+                results.append(calc_pivots(float(bar["High"]), float(bar["Low"]), float(bar["Close"]), live_price, label, ts_lbl))
 
-        # 1D, 1W, 1M single closed bars
-        for label, df in [("1D", df_1d), ("1W", df_1w), ("1M", df_1mo)]:
-            if df is not None and len(df) >= 2:
-                bar = df.iloc[-2]
-                results.append(calc_pivots(float(bar["High"]), float(bar["Low"]), float(bar["Close"]), live_price, label))
+        # 4H: Group completed 1H bars by trading day (first 4 hours: 9:15-13:15, or last completed session)
+        if df_1h is not None and len(df_1h) >= 4:
+            completed_1h = df_1h.iloc[:-1] if market_live else df_1h
+            last_session_date = completed_1h.index[-1].date()
+            session_bars = completed_1h[completed_1h.index.date == last_session_date]
+            # Use first 4 hourly bars of session if >=4 exist, else last 4 completed hourly bars
+            bars_4h = session_bars.iloc[:4] if len(session_bars) >= 4 else completed_1h.iloc[-4:]
+            h_4h = float(bars_4h["High"].max())
+            l_4h = float(bars_4h["Low"].min())
+            c_4h = float(bars_4h["Close"].iloc[-1])
+            ts_4h = f"{bars_4h.index[0].strftime('%d %b %H:%M')}-{bars_4h.index[-1].strftime('%H:%M')}"
+            results.append(calc_pivots(h_4h, l_4h, c_4h, live_price, "4H", ts_4h))
 
-        # 2M aggregated from last 2 closed 1M bars (iloc[-3:-1])
+        # 1D: If today's date matches last bar and market is live, use iloc[-2]; otherwise iloc[-1]
+        if df_1d is not None and len(df_1d) >= 2:
+            d_idx = -2 if (market_live and df_1d.index[-1].date() == now_ist.date()) else -1
+            bar = df_1d.iloc[d_idx]
+            results.append(calc_pivots(float(bar["High"]), float(bar["Low"]), float(bar["Close"]), live_price, "1D", df_1d.index[d_idx].strftime("%d %b %Y")))
+
+        # 1W: If current week is still active (Mon-Fri before 15:30 Fri), use iloc[-2]; else iloc[-1]
+        if df_1w is not None and len(df_1w) >= 2:
+            same_week = df_1w.index[-1].isocalendar()[:2] == now_ist.isocalendar()[:2]
+            w_idx = -2 if (same_week and (now_ist.weekday() < 4 or market_live)) else -1
+            bar = df_1w.iloc[w_idx]
+            results.append(calc_pivots(float(bar["High"]), float(bar["Low"]), float(bar["Close"]), live_price, "1W", f"Wk of {df_1w.index[w_idx].strftime('%d %b')}"))
+
+        # 1M & 2M: Exclude current calendar month if it matches now_ist (year, month)
         if df_1mo is not None and len(df_1mo) >= 3:
-            closed_2m = df_1mo.iloc[-3:-1]
-            h_2m = float(closed_2m["High"].max())
-            l_2m = float(closed_2m["Low"].min())
-            c_2m = float(closed_2m["Close"].iloc[-1])
-            results.append(calc_pivots(h_2m, l_2m, c_2m, live_price, "2M"))
+            last_bar_dt = df_1mo.index[-1]
+            curr_month_in_df = (last_bar_dt.year == now_ist.year and last_bar_dt.month == now_ist.month)
+            closed_months = df_1mo.iloc[:-1] if curr_month_in_df else df_1mo
 
-        payload = {"symbol": "BSE SENSEX (^BSESN)", "mid": live_price, "timeframes": results}
+            # 1M (Last completed month)
+            m1_bar = closed_months.iloc[-1]
+            results.append(calc_pivots(
+                float(m1_bar["High"]), float(m1_bar["Low"]), float(m1_bar["Close"]),
+                live_price, "1M", closed_months.index[-1].strftime("%b %Y")
+            ))
+
+            # 2M (Last 2 completed months combined)
+            m2_bars = closed_months.iloc[-2:]
+            h_2m = float(m2_bars["High"].max())
+            l_2m = float(m2_bars["Low"].min())
+            c_2m = float(m2_bars["Close"].iloc[-1])
+            lbl_2m = f"{m2_bars.index[0].strftime('%b')}-{m2_bars.index[1].strftime('%b %Y')}"
+            results.append(calc_pivots(h_2m, l_2m, c_2m, live_price, "2M", lbl_2m))
+
+        payload = {
+            "symbol": "BSE SENSEX (^BSESN)",
+            "mid": live_price,
+            "market_status": "LIVE MARKET" if market_live else "MARKET CLOSED",
+            "timeframes": results,
+        }
         CACHE["data"] = payload
-        CACHE["ts"] = now
+        CACHE["ts"] = now_ts
         return payload
     except Exception as e:
         return {"error": f"Server error: {str(e)}"}
@@ -139,14 +192,15 @@ def dashboard():
 <style>
   body { background:#0b0f19; color:#e2e8f0; font-family:system-ui,sans-serif; margin:0; padding:14px; }
   .header { display:flex; justify-content:space-between; align-items:center; background:#111827; padding:14px 18px; border-radius:10px; border:1px solid #1f2937; margin-bottom:14px; }
-  .price { font-size:24px; font-weight:700; color:#38bdf8; }
+  .price { font-size:22px; font-weight:700; color:#38bdf8; }
   .wrap { overflow-x:auto; border-radius:10px; }
-  table { width:100%; border-collapse:collapse; background:#111827; min-width:720px; }
-  th, td { padding:10px 12px; text-align:right; border-bottom:1px solid #1f2937; font-variant-numeric:tabular-nums; font-size:14px; }
+  table { width:100%; border-collapse:collapse; background:#111827; min-width:860px; }
+  th, td { padding:10px 12px; text-align:right; border-bottom:1px solid #1f2937; font-variant-numeric:tabular-nums; font-size:13px; }
   th { background:#1e293b; color:#94a3b8; font-size:11px; text-transform:uppercase; }
   td:first-child, th:first-child { text-align:left; font-weight:700; position:sticky; left:0; background:#111827; }
-  td:last-child, th:last-child { text-align:left; }
+  td:nth-child(2), th:nth-child(2), td:last-child, th:last-child { text-align:left; }
   .r-col { color:#f87171; } .s-col { color:#34d399; } .eq-col { color:#60a5fa; font-weight:700; }
+  .hlc-col { color:#94a3b8; font-size:11px; white-space:nowrap; }
   .active-cell { background:rgba(56,189,248,0.22); border:1px solid #38bdf8; border-radius:4px; font-weight:700; }
   .badge { padding:4px 8px; border-radius:6px; font-size:11px; font-weight:600; white-space:nowrap; display:inline-block; }
   .badge-active { background:#0c4a6e; color:#bae6fd; border:1px solid #0284c7; }
@@ -157,7 +211,7 @@ def dashboard():
 <body>
   <div class="header">
     <div>
-      <div style="font-size:11px;color:#94a3b8;">BSE SENSEX 9-TIMEFRAME CLOUD MATRIX</div>
+      <div style="font-size:11px;color:#94a3b8;" id="mktStatus">BSE SENSEX 9-TIMEFRAME MATRIX</div>
       <div class="price" id="livePrice">Loading...</div>
     </div>
     <div style="color:#94a3b8;font-size:12px;">15s Refresh</div>
@@ -166,7 +220,7 @@ def dashboard():
     <table>
       <thead>
         <tr>
-          <th>TF</th><th>S3</th><th>S2</th><th>S1</th><th>EQ (P)</th><th>R1</th><th>R2</th><th>R3</th><th>Status</th>
+          <th>TF</th><th>Source Candle</th><th>S3</th><th>S2</th><th>S1</th><th>EQ (P)</th><th>R1</th><th>R2</th><th>R3</th><th>Status</th>
         </tr>
       </thead>
       <tbody id="matrixBody"></tbody>
@@ -179,6 +233,7 @@ async function refresh() {
     const res = await fetch('/api/levels');
     const data = await res.json();
     if (data.error) { document.getElementById('livePrice').innerText = data.error; return; }
+    document.getElementById('mktStatus').innerText = `BSE SENSEX 9-TF MATRIX • ${data.market_status}`;
     document.getElementById('livePrice').innerText = `${data.symbol}: ${fmt(data.mid)}`;
     document.getElementById('matrixBody').innerHTML = data.timeframes.map(row => {
       const L = row.levels;
@@ -186,6 +241,7 @@ async function refresh() {
       const bCls = row.is_active ? 'badge-active' : (row.bias==='BULLISH' ? 'badge-bull' : 'badge-bear');
       return `<tr>
         <td>${row.tf}</td>
+        <td><div>${row.period}</div><div class="hlc-col">${row.hlc}</div></td>
         ${cell('S3','s-col')}${cell('S2','s-col')}${cell('S1','s-col')}
         ${cell('EQ','eq-col')}
         ${cell('R1','r-col')}${cell('R2','r-col')}${cell('R3','r-col')}
